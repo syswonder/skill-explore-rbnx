@@ -19,8 +19,9 @@ Threading:
   - heartbeat thread (in atlas_bridge): unrelated.
 
 Nav integration:
-  The skill calls navigation MCP contracts resolved through atlas. It does
-  NOT subscribe to /goal_pose or /cmd_vel — that would skip the navigation
+  The skill calls service/navigation/navigate and its status/cancel controls as
+  MCP tools against the endpoints atlas resolved at startup. We do
+  NOT subscribe to /goal_pose or /cmd_vel — that would skip the nav
   service's contract surface and break the abstraction.
 """
 from __future__ import annotations
@@ -36,12 +37,20 @@ from typing import Any, List, Optional, Tuple
 log = logging.getLogger("explore_rbnx.controller")
 
 
-class _NavRunStillActiveError(RuntimeError):
-    """Cancellation did not establish a terminal Nav2 run state."""
+class _NavigationRunMissing(RuntimeError):
+    pass
 
 
-class _NavRunUnaddressableError(_NavRunStillActiveError):
-    """Navigation may be active but has no usable run ID."""
+def _navigation_state(response: Any, run_id: str) -> str:
+    if not isinstance(response, dict):
+        return "unknown"
+    if response.get("known") is False and response.get("detail") == "unknown run_id":
+        raise _NavigationRunMissing(
+            f"navigation no longer knows run_id {run_id}; ownership lost; stop unconfirmed"
+        )
+    if response.get("known") is True:
+        return str(response.get("state", "")).upper()
+    return "unknown"
 
 
 @dataclass
@@ -50,13 +59,6 @@ class TaskHandle:
     started_at: float
     timeout_s: float                  # 0 = no timeout
     max_speed_m_s: float
-    nav_speed_previous_percentage: Optional[float] = None
-    nav_speed_cap_percentage: Optional[float] = None
-    nav_configured_max_speed_m_s: Optional[float] = None
-    nav_min_speed_percentage: Optional[float] = None
-    active_nav_run_id: Optional[str] = None
-    terminal_state: Optional[str] = None
-    terminal_detail: str = ""
     state: str = "exploring"          # exploring | done | timeout | canceled | error
     detail: str = "started"
     last_target_xy: Optional[Tuple[float, float]] = None
@@ -75,6 +77,12 @@ class TaskHandle:
     consecutive_nav_failures: int = 0
     empty_sweeps: int = 0             # sweeps in a row that found no target
     thread: Optional[threading.Thread] = None
+    nav_run_id: str = ""
+    nav_starting: bool = False
+    nav_start_error: str = ""
+    nav_cancel_error: str = ""
+    nav_stop_error: str = ""
+    finished_at: Optional[float] = None
 
 
 @dataclass
@@ -127,15 +135,11 @@ class ExploreController:
 
     # Navigation legs
     NAV_POLL_PERIOD_S = 1.0
-    NAV_CANCEL_WAIT_S = 10.0
-    NAV_SHUTDOWN_CANCEL_S = 2.0
-    NAV_SPEED_ABS_TOLERANCE_M_S = 1e-9
-    NAV_SPEED_REL_TOLERANCE = 1e-8
-    # Providers commonly quantize the session percentage (37.5% -> 38%),
-    # so an applied cap may exceed the request by one percentage point of
-    # the configured maximum and still count as applied.
-    NAV_SPEED_QUANTUM = 0.01
     NAV_GOAL_TIMEOUT_S = 60.0             # minimum per leg
+    NAV_RPC_TIMEOUT_S = 5.0
+    NAV_CANCEL_POLL_TIMEOUT_S = 2.0
+    NAV_CANCEL_POLL_PERIOD_S = 0.2
+    NAV_STOP_WAIT_TIMEOUT_S = 15.0
     LEG_TIMEOUT_PER_M_S = 7.0             # per metre of path, above the minimum
     LOOP_QUIET_PERIOD_S = 2.0             # pause between legs
 
@@ -150,8 +154,6 @@ class ExploreController:
                  nav_navigate_endpoint: str,
                  nav_status_endpoint: str,
                  nav_cancel_endpoint: str,
-                 nav_get_speed_limit_endpoint: Optional[str] = None,
-                 nav_set_speed_limit_endpoint: Optional[str] = None,
                  scene_objects_endpoint: Optional[str] = None,
                  strategy: Optional[str] = None,
                  robot_radius_m: Optional[float] = None,
@@ -172,7 +174,7 @@ class ExploreController:
         self._latest_costmap: Any = None
         self._costmap_received = 0.0
         self._costmap_notes: set = set()
-        # Navigation endpoints typically point at the same FastMCP
+        # All three nav endpoints typically point at the same FastMCP
         # server (http://host:port/mcp/) — atlas hands us the URL each
         # tool registered under. Keep separate fields so a future
         # multi-endpoint nav setup (e.g. nav2-wrapper for some modes,
@@ -181,8 +183,6 @@ class ExploreController:
             "navigate": nav_navigate_endpoint,
             "status":   nav_status_endpoint,
             "cancel":   nav_cancel_endpoint,
-            "get_speed_limit": nav_get_speed_limit_endpoint,
-            "set_speed_limit": nav_set_speed_limit_endpoint,
         }
         # Optional: Scene sees what the lidar cannot. None means this
         # deployment has no Scene, and exploration proceeds without the
@@ -198,6 +198,7 @@ class ExploreController:
         # its origin, and cells recorded against an earlier map would land
         # somewhere else on the next one.
         self._visited_xy: set = set()
+        self._cancel_lock = threading.Lock()
         self._task: Optional[TaskHandle] = None
 
         self._ros: Optional[dict] = None
@@ -250,17 +251,10 @@ class ExploreController:
         log.info("rclpy spinning; subscribed to map_topic=%s", self.map_topic)
 
     def stop_runtime(self) -> None:
-        if self._task and self._task.state == "exploring":
-            self.cancel(None)
-        elif self._task and self._task.active_nav_run_id:
-            # Shutdown cannot wait out the bounded recovery cancel() now
-            # performs for a leftover run (and a dead nav server would
-            # stretch it further); drop the goal best-effort so the robot
-            # stops, and leave the session limit to an interactive cancel().
-            # _mcp_call_sync never raises; it logs its own failures.
-            self._mcp_call_sync("cancel",
-                                {"run_id": self._task.active_nav_run_id},
-                                timeout_s=self.NAV_SHUTDOWN_CANCEL_S)
+        if self._task:
+            accepted, detail = self.cancel(None)
+            if not accepted:
+                log.error("shutdown navigation stop unconfirmed: %s", detail)
         self._stop_evt.set()
         if self._spin_thread:
             self._spin_thread.join(timeout=3.0)
@@ -375,22 +369,14 @@ class ExploreController:
     def start(self, *, area_hint: str, timeout_s: float,
               max_speed_m_s: float) -> TaskHandle:
         with self._lock:
-            if self._task is not None and self._task.state == "exploring":
+            if self._task is not None and (
+                self._task.state == "exploring"
+                or self._task.nav_starting or self._task.nav_run_id
+            ):
                 raise RuntimeError(
                     f"another exploration task is already running "
                     f"(task_id={self._task.task_id}). Call cancel() "
                     f"before starting a new one.")
-            if (self._task is not None
-                    and self._task.active_nav_run_id is not None):
-                raise RuntimeError(
-                    "a previous Nav2 goal may still be active; refusing to "
-                    "start another exploration")
-            if (self._task is not None
-                    and self._task.nav_speed_previous_percentage is not None):
-                raise RuntimeError(
-                    "the previous Explore task could not restore the prior "
-                    "Nav2 session speed limit; restore it before starting "
-                    "another exploration")
             # Reset visited history for the new task so we don't carry
             # over stale cells from a prior incomplete run.
             self._visited_xy = set()
@@ -409,62 +395,68 @@ class ExploreController:
         return handle
 
     def cancel(self, task_id: Optional[str]) -> Tuple[bool, str]:
-        run_to_cancel: Optional[str] = None
-        leftover = False
-        message = ""
+        """Retain the navigation handle until navigation reports a known terminal status."""
         with self._lock:
             t = self._task
             if t is None:
                 return True, "no active task (no-op)"
             if task_id and t.task_id != task_id:
                 return False, f"task_id mismatch (active={t.task_id})"
-            if t.state != "exploring":
-                # Idempotent for the task itself, but a task that ended
-                # without proving its run terminal can leave Nav2 driving;
-                # recover that run here — the task thread that would have
-                # is gone.
-                run_to_cancel = t.active_nav_run_id or None
-                restore_pending = (t.active_nav_run_id is None
-                                   and t.nav_speed_previous_percentage is not None)
-                if run_to_cancel is None and not restore_pending:
-                    return True, (
-                        f"task already in terminal state {t.state} (no-op)")
-                leftover = True
-                message = (f"task already in terminal state {t.state}; "
-                           f"cancelling leftover nav run {run_to_cancel!r}")
+            if t.state != "exploring" and not (
+                t.nav_starting or t.nav_run_id or t.nav_start_error or t.nav_stop_error
+            ):
+                return True, f"task already in terminal state {t.state} (no-op)"
+            t.cancel_requested = True
+            t.detail = "cancel requested"
+        accepted, detail = self._cancel_navigation(t)
+        return accepted, f"{t.task_id}: {detail}"
+
+    def _cancel_navigation(self, handle: TaskHandle) -> Tuple[bool, str]:
+        """Serialize worker and RPC cancellation without holding the state lock."""
+        with self._cancel_lock:
+            with self._lock:
+                run_id = handle.nav_run_id
+                starting = handle.nav_starting
+                start_error = handle.nav_start_error
+                stop_error = handle.nav_stop_error
+            if starting:
+                accepted, detail = False, "navigation start pending; stop unconfirmed"
+            elif start_error:
+                accepted, detail = False, f"no navigation run_id available; {start_error}"
+            elif not run_id and stop_error:
+                accepted, detail = False, stop_error
+            elif not run_id:
+                accepted, detail = True, "no active navigation; local cancel requested"
             else:
-                t.cancel_requested = True
-                t.detail = "cancel requested"
-                run_to_cancel = t.active_nav_run_id or None
-                message = f"cancel requested for {t.task_id}"
-        if t.state != "exploring" and run_to_cancel is None:
-            # The run already ended but restoring the session limit failed
-            # earlier; retry it so start() is not blocked for good.
-            restore_error = self._restore_nav_speed_limit(t)
-            if restore_error:
-                return False, f"task already in terminal state {t.state}; {restore_error}"
-            return True, (f"task already in terminal state {t.state}; "
-                          "session speed limit restored")
-        if leftover:
-            # See the run through to a terminal state, then give the
-            # session the speed limit this task had been holding — the
-            # cap is shared with every other consumer of the session.
-            try:
-                terminal = self._cancel_nav_run_and_wait(run_to_cancel, t)
-            except Exception as e:  # noqa: BLE001
-                return False, f"{message}; {e}"
-            message += f" (Nav2 terminal: {terminal})"
-            restore_error = self._restore_nav_speed_limit(t)
-            if restore_error:
-                return False, f"{message}; {restore_error}"
-            return True, f"{message}; session speed limit restored"
-        # Best-effort: tell nav to drop the goal it is actually driving so
-        # the robot stops now rather than at the task thread's next poll.
-        # Only the tracked run_id — never the empty-ID latest-run fallback.
-        # _mcp_call_sync never raises; it logs its own failures.
-        if run_to_cancel:
-            self._mcp_call_sync("cancel", {"run_id": run_to_cancel})
-        return True, message
+                try:
+                    accepted, detail = self._nav_cancel_rpc(run_id)
+                except _NavigationRunMissing as error:
+                    accepted, detail = False, str(error)
+                    with self._lock:
+                        if handle.nav_run_id == run_id:
+                            handle.nav_run_id = ""
+                            handle.nav_stop_error = detail
+                except Exception as error:
+                    accepted, detail = False, str(error)
+                if not accepted:
+                    detail = f"navigation cancel failed; stop unconfirmed: {detail}"
+            with self._lock:
+                if not accepted and not (
+                    handle.nav_starting or handle.nav_run_id
+                    or handle.nav_start_error or handle.nav_stop_error
+                ):
+                    accepted, detail = True, "navigation is no longer active"
+                handle.nav_cancel_error = "" if accepted else detail
+                if accepted and handle.nav_run_id == run_id:
+                    handle.nav_run_id = ""
+                    handle.nav_stop_error = ""
+                if handle.cancel_requested:
+                    handle.detail = detail
+                    if handle.state != "exploring":
+                        handle.state = "canceled" if accepted else "error"
+            if not accepted:
+                log.warning("[%s] %s", handle.task_id, detail)
+            return accepted, detail
 
     def status(self, task_id: Optional[str]) -> Optional[dict]:
         with self._lock:
@@ -473,14 +465,17 @@ class ExploreController:
                 return None
             if task_id and t.task_id != task_id:
                 return None
-            elapsed = time.time() - t.started_at
+            elapsed = (t.finished_at if t.finished_at is not None else time.time()) - t.started_at
             return {
                 "state": t.state,
                 "area_m2": float(t.last_area_m2),
                 "frontiers_left": _frontiers_left_count(self._latest_map),
                 "elapsed_s": float(elapsed),
                 "eta_s": -1.0,    # we don't currently estimate
-                "detail": t.detail,
+                "detail": (
+                    f"{t.detail}; {t.nav_cancel_error}"
+                    if t.state == "exploring" and t.nav_cancel_error else t.detail
+                ),
                 "task_id": t.task_id,
             }
 
@@ -490,223 +485,10 @@ class ExploreController:
         error: a thread that dies quietly leaves it exploring for good, which
         refuses every new task and any cancel."""
         try:
-            self._prepare_nav_speed_limit(handle)
             self._explore(handle)
         except Exception as e:  # noqa: BLE001
             log.exception("[%s] exploration failed", handle.task_id)
-            detail = f"{type(e).__name__}: {e}"
-            if (handle.active_nav_run_id
-                    and not isinstance(e, _NavRunStillActiveError)):
-                try:
-                    self._cancel_nav_run_and_wait(
-                        handle.active_nav_run_id, handle)
-                except Exception as cancel_error:  # noqa: BLE001
-                    detail += f"; cancellation cleanup failed: {cancel_error}"
-            self._terminate(handle, "error", detail)
-        finally:
-            if handle.active_nav_run_id is not None:
-                if handle.active_nav_run_id:
-                    restore_error = (
-                        f"Nav2 run {handle.active_nav_run_id!r} may still be active; "
-                        "exploration speed cap retained")
-                else:
-                    restore_error = (
-                        "Nav2 may have accepted a goal without a usable run_id; "
-                        "exploration speed cap retained")
-            else:
-                restore_error = self._restore_nav_speed_limit(handle)
-            with self._lock:
-                if handle.terminal_state is None:
-                    handle.terminal_state = "error"
-                    handle.terminal_detail = "task exited without a terminal state"
-                if restore_error and restore_error not in handle.terminal_detail:
-                    handle.terminal_state = "error"
-                    handle.terminal_detail = (
-                        f"{handle.terminal_detail}; {restore_error}"
-                        if handle.terminal_detail else restore_error)
-                handle.state = handle.terminal_state
-                handle.detail = handle.terminal_detail
-            log.info("[%s] task %s: %s", handle.task_id,
-                     handle.state, handle.detail)
-
-    def _nav_speed_limit_state(self) -> Tuple[float, float, float]:
-        """Return Nav2's configured maximum, minimum percentage and session limit."""
-        if (not self._nav_endpoints["get_speed_limit"]
-                or not self._nav_endpoints["set_speed_limit"]):
-            raise RuntimeError(
-                "Nav2 speed-limit controls are unavailable; refusing to drive "
-                "without applying max_speed_m_s")
-
-        current = self._mcp_call_sync("get_speed_limit", {})
-        if not isinstance(current, dict):
-            current = {}
-        if not current.get("available", False):
-            detail = str(current.get("detail", "")).strip()
-            suffix = f": {detail}" if detail else ""
-            raise RuntimeError(
-                f"Nav2 speed-limit state is unavailable before driving{suffix}")
-        if current.get("scope") != "session":
-            raise RuntimeError(
-                "cannot safely save the prior Nav2 session speed limit while "
-                f"the reported scope is {current.get('scope')!r}")
-
-        try:
-            max_speed_m_s = float(current["max_linear_speed_mps"])
-            min_percentage = float(current["min_percentage"])
-            previous_percentage = float(current["effective_percentage"])
-        except (KeyError, TypeError, ValueError) as e:
-            raise RuntimeError(
-                "Nav2 returned incomplete speed-limit state") from e
-        if (not math.isfinite(max_speed_m_s) or max_speed_m_s <= 0.0
-                or not math.isfinite(min_percentage)
-                or min_percentage <= 0.0 or min_percentage > 100.0
-                or not math.isfinite(previous_percentage)
-                or previous_percentage < min_percentage
-                or previous_percentage > 100.0):
-            raise RuntimeError("Nav2 returned invalid speed-limit bounds")
-
-        return max_speed_m_s, min_percentage, previous_percentage
-
-    def _prepare_nav_speed_limit(self, handle: TaskHandle) -> None:
-        """Validate the requested cap and provider state before any goal."""
-        max_speed_m_s, min_percentage, _ = self._nav_speed_limit_state()
-        try:
-            requested_speed_m_s = float(handle.max_speed_m_s)
-        except (TypeError, ValueError) as e:
-            raise RuntimeError(
-                f"max_speed_m_s must be positive and finite, got "
-                f"{handle.max_speed_m_s!r}") from e
-        if not math.isfinite(requested_speed_m_s) or requested_speed_m_s <= 0.0:
-            raise RuntimeError(
-                f"max_speed_m_s must be positive and finite, got "
-                f"{handle.max_speed_m_s!r}")
-
-        requested_percentage = min(
-            100.0, requested_speed_m_s / max_speed_m_s * 100.0)
-        if max_speed_m_s * requested_percentage / 100.0 > requested_speed_m_s:
-            requested_percentage = math.nextafter(requested_percentage, 0.0)
-        if requested_percentage < min_percentage:
-            minimum_speed_m_s = max_speed_m_s * min_percentage / 100.0
-            raise RuntimeError(
-                f"max_speed_m_s={requested_speed_m_s:g} is below Nav2's "
-                f"minimum supported speed {minimum_speed_m_s:g} m/s "
-                f"({min_percentage:g}%)")
-
-        handle.nav_speed_cap_percentage = requested_percentage
-        handle.nav_configured_max_speed_m_s = max_speed_m_s
-        handle.nav_min_speed_percentage = min_percentage
-
-    def _apply_nav_speed_limit(self, handle: TaskHandle) -> None:
-        """Cap the session before submitting each goal, then restore per leg."""
-        if (handle.nav_speed_cap_percentage is None
-                or handle.nav_configured_max_speed_m_s is None
-                or handle.nav_min_speed_percentage is None):
-            raise RuntimeError("Nav2 exploration speed cap was not prepared")
-        max_speed_m_s, min_percentage, previous_percentage = (
-            self._nav_speed_limit_state())
-        requested_speed_m_s = float(handle.max_speed_m_s)
-        if (not math.isclose(max_speed_m_s,
-                             handle.nav_configured_max_speed_m_s,
-                             rel_tol=1e-9, abs_tol=1e-6)
-                or not math.isclose(min_percentage,
-                                    handle.nav_min_speed_percentage,
-                                    rel_tol=1e-9, abs_tol=1e-6)):
-            raise RuntimeError(
-                "Nav2 speed-limit configuration changed before the next goal")
-        if handle.nav_speed_cap_percentage < min_percentage:
-            raise RuntimeError(
-                "Nav2 minimum supported speed changed before the next goal")
-
-        # Keep a slower session policy in force and save its exact value for
-        # restoration when this Nav2 run reaches any terminal state.
-        requested_percentage = min(handle.nav_speed_cap_percentage,
-                                   previous_percentage)
-        handle.nav_speed_previous_percentage = previous_percentage
-        result = self._mcp_call_sync("set_speed_limit", {
-            "percentage": requested_percentage,
-            "run_id": "",
-            "persist": True,
-        })
-        if not isinstance(result, dict):
-            result = {}
-        if not result.get("accepted", False):
-            detail = str(result.get("detail", "")).strip()
-            suffix = f": {detail}" if detail else ""
-            raise RuntimeError(f"Nav2 rejected the exploration speed cap{suffix}")
-        try:
-            effective_percentage = float(result["effective_percentage"])
-            effective_speed_m_s = float(result["effective_linear_speed_mps"])
-        except (KeyError, TypeError, ValueError) as e:
-            raise RuntimeError(
-                "Nav2 returned incomplete state after applying the speed cap") from e
-        speed_tolerance = max(
-            self.NAV_SPEED_ABS_TOLERANCE_M_S,
-            requested_speed_m_s * self.NAV_SPEED_REL_TOLERANCE,
-            max_speed_m_s * self.NAV_SPEED_QUANTUM,
-        )
-        percentage_tolerance = 100.0 * speed_tolerance / max_speed_m_s
-        if (result.get("scope") != "session"
-                or not math.isfinite(effective_percentage)
-                or not math.isfinite(effective_speed_m_s)
-                or effective_percentage > requested_percentage + percentage_tolerance
-                or effective_speed_m_s > requested_speed_m_s + speed_tolerance):
-            raise RuntimeError(
-                "Nav2 did not safely apply the requested exploration speed cap")
-        if effective_speed_m_s > (requested_speed_m_s
-                                  + self.NAV_SPEED_ABS_TOLERANCE_M_S):
-            # The quantum tolerance above admits a provider that rounds the
-            # session percentage up; say so — for small caps the relative
-            # overshoot can be large (5% floor requested, 6% applied).
-            log.warning(
-                "Nav2 applied a quantized speed cap: requested %.4g m/s, "
-                "effective %.4g m/s", requested_speed_m_s, effective_speed_m_s)
-
-    def _restore_nav_speed_limit(self, handle: TaskHandle) -> Optional[str]:
-        """Restore and verify the exact session percentage saved for this goal."""
-        previous_percentage = handle.nav_speed_previous_percentage
-        if handle.active_nav_run_id is not None or previous_percentage is None:
-            return None
-
-        failure = "Nav2 did not confirm restoration of its prior session speed limit"
-        last_error = ""
-        last_detail = ""
-        for _ in range(2):
-            try:
-                result = self._mcp_call_sync("set_speed_limit", {
-                    "percentage": previous_percentage,
-                    "run_id": "",
-                    "persist": True,
-                })
-            except Exception as e:  # noqa: BLE001 — keep retrying restoration
-                last_error = str(e)
-                continue
-            if not isinstance(result, dict):
-                result = {}
-            try:
-                effective_percentage = float(result["effective_percentage"])
-            except (KeyError, TypeError, ValueError):
-                effective_percentage = float("nan")
-            if (result.get("accepted", False)
-                    and result.get("scope") == "session"
-                    and math.isfinite(effective_percentage)
-                    and math.isclose(effective_percentage, previous_percentage,
-                                     rel_tol=1e-9,
-                                     # A quantizing provider may land one
-                                     # grid point off the saved value, just
-                                     # as it may when applying the cap.
-                                     abs_tol=max(1e-6,
-                                                 100.0 * self.NAV_SPEED_QUANTUM))):
-                handle.nav_speed_previous_percentage = None
-                return None
-            last_detail = str(result.get("detail", "")).strip()
-        # Report the outcome once, with the latest cause — not the message
-        # re-prefixed onto itself once per attempt.
-        reasons = [failure]
-        if last_error:
-            reasons.append(f"last error: {last_error}")
-        if last_detail:
-            reasons.append(f"last detail: {last_detail}")
-        return ": ".join(reasons)
+            self._terminate(handle, "error", f"{type(e).__name__}: {e}")
 
     def _explore(self, handle: TaskHandle) -> None:
         """Explore until no frontier is worth a visit, then end the task.
@@ -755,6 +537,10 @@ class ExploreController:
 
     def _interrupted(self, handle: TaskHandle,
                      deadline: Optional[float]) -> Optional[Tuple[str, str]]:
+        if handle.nav_start_error:
+            return "error", handle.nav_start_error
+        if handle.nav_stop_error:
+            return "error", handle.nav_stop_error
         if handle.cancel_requested:
             return "canceled", "user-requested cancel"
         if deadline is not None and time.time() > deadline:
@@ -917,8 +703,20 @@ class ExploreController:
         ok, msg = self._nav_navigate_blocking(
             tx, ty, yaw=math.atan2(fy - hy, fx - hx),
             timeout_s=leg_timeout, cancel_evt=handle)
+        if handle.nav_start_error:
+            return "error", handle.nav_start_error
+        if handle.nav_stop_error:
+            return "error", handle.nav_stop_error
         if handle.cancel_requested:
             return "canceled", "cancel during nav"
+        with self._lock:
+            unresolved = handle.nav_starting or bool(handle.nav_run_id)
+        if unresolved:
+            if not self._wait_for_navigation_stop(handle, msg):
+                return None
+            end = self._interrupted(handle, deadline)
+            if end:
+                return end
         if step.close:
             handle.close_visits.append((fx, fy))
         if ok:
@@ -938,10 +736,61 @@ class ExploreController:
         time.sleep(self.LOOP_QUIET_PERIOD_S)
         return None
 
-    def _terminate(self, handle: TaskHandle, state: str, detail: str) -> None:
+    def _wait_for_navigation_stop(self, handle: TaskHandle, detail: str) -> bool:
+        """Bound worker cleanup while preserving uncertain remote ownership."""
+        deadline = time.monotonic() + self.NAV_STOP_WAIT_TIMEOUT_S
+        while time.monotonic() < deadline:
+            with self._lock:
+                if handle.nav_start_error or handle.nav_stop_error:
+                    return False
+            accepted, _ = self._cancel_navigation(handle)
+            if accepted:
+                return True
+            with self._lock:
+                if handle.nav_start_error or handle.nav_stop_error:
+                    return False
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                handle.state = "exploring"
+                handle.detail = detail
+                handle.finished_at = None
+            if self._stop_evt.wait(min(self.NAV_POLL_PERIOD_S, remaining)):
+                with self._lock:
+                    handle.nav_stop_error = (
+                        "exploration runtime stopped before navigation termination "
+                        "was confirmed; owned run retained; stop unconfirmed"
+                    )
+                return False
         with self._lock:
-            handle.terminal_state = state
-            handle.terminal_detail = detail
+            if not (
+                handle.nav_starting or handle.nav_run_id
+                or handle.nav_start_error or handle.nav_stop_error
+            ):
+                return True
+            handle.nav_stop_error = (
+                "navigation stop confirmation timed out; "
+                "owned run retained; stop unconfirmed"
+            )
+        return False
+
+    def _terminate(self, handle: TaskHandle, state: str, detail: str) -> None:
+        """Retain owned navigation until terminal; report unknown starts explicitly."""
+        stopped = self._wait_for_navigation_stop(handle, detail)
+        with self._lock:
+            problem = handle.nav_start_error or handle.nav_stop_error
+            if problem:
+                state = "error"
+                if problem not in detail:
+                    detail = f"{detail}; {problem}"
+            elif not stopped and (handle.nav_starting or handle.nav_run_id):
+                state = "error"
+                detail = f"{detail}; navigation stop unconfirmed"
+            handle.state = state
+            handle.detail = detail
+            if handle.finished_at is None:
+                handle.finished_at = time.time()
+        log.info("[%s] task %s: %s", handle.task_id, state, detail)
 
     def _wait_for_map(self, timeout_s: float) -> Any:
         deadline = time.time() + timeout_s
@@ -979,10 +828,14 @@ class ExploreController:
             handle.detail = (f"sweep at ({x:.2f},{y:.2f}) "
                              f"yaw={math.degrees(target_yaw)%360:.0f}°")
             log.info("[%s] %s", handle.task_id, handle.detail)
-            ok, _ = self._nav_navigate_blocking(
+            ok, detail = self._nav_navigate_blocking(
                 x, y, yaw=target_yaw, timeout_s=segment_timeout,
                 cancel_evt=handle)
             if not ok:
+                with self._lock:
+                    unresolved = handle.nav_starting or bool(handle.nav_run_id)
+                if unresolved and not handle.cancel_requested:
+                    self._wait_for_navigation_stop(handle, detail)
                 return
             time.sleep(0.5)
 
@@ -1077,17 +930,8 @@ class ExploreController:
         MCP handler threads, each with its own event loop, and every
         call already opens its own MCP session."""
         from fastmcp import Client
-        endpoint_key = {
-            "navigate": "navigate",
-            "status": "status",
-            "cancel": "cancel",
-            "get_speed_limit": "get_speed_limit",
-            "set_speed_limit": "set_speed_limit",
-        }.get(tool, "navigate")
-        endpoint = self._nav_endpoints[endpoint_key]
-        if not endpoint:
-            return {}
-        async with Client(endpoint) as c:
+        # All three endpoints typically share the same base URL.
+        async with Client(self._nav_endpoints[tool]) as c:
             result = await c.call_tool(tool, args)
             # FastMCP returns a list of TextContent; the tool returned
             # JSON-serialised dict in its sole entry.
@@ -1100,170 +944,103 @@ class ExploreController:
             except Exception:
                 return {"raw": txt}
 
-    def _mcp_call_sync(self, tool: str, args: dict, *,
-                       timeout_s: float = None) -> dict:
+    def _mcp_call_sync(self, tool: str, args: dict) -> dict:
+        """Bound transport failures so a cancel cannot wait indefinitely."""
         try:
-            return _run_coroutine_sync(lambda: self._mcp_call(tool, args),
-                                       timeout_s)
+            return _run_coroutine_sync(
+                lambda: self._mcp_call(tool, args), timeout_s=self.NAV_RPC_TIMEOUT_S,
+            )
         except Exception as e:  # noqa: BLE001
-            log.warning("mcp call %s failed: %s", tool, e)
+            log.warning("mcp call %s failed (%s): %s", tool, type(e).__name__, e)
             return {}
 
     def _nav_navigate_blocking(self, x: float, y: float, *,
                                  yaw: Optional[float],
                                  timeout_s: float,
                                  cancel_evt: TaskHandle) -> Tuple[bool, str]:
-        try:
-            self._apply_nav_speed_limit(cancel_evt)
-            if cancel_evt.cancel_requested:
-                return False, "canceled before nav submission"
-            # Navigate.srv carries a PoseStamped (`goal`). Encode xy in
-            # position and yaw as a unit quaternion. An identity quaternion
-            # means yaw 0 rather than "any heading".
-            if yaw is not None:
-                qz, qw = math.sin(yaw / 2.0), math.cos(yaw / 2.0)
-            else:
-                qz, qw = 0.0, 1.0
-            goal_pose = {
-                "header": {"frame_id": "map",
-                           "stamp": {"sec": 0, "nanosec": 0}},
-                "pose": {
-                    "position": {"x": float(x), "y": float(y), "z": 0.0},
-                    "orientation": {"x": 0.0, "y": 0.0, "z": qz, "w": qw},
-                },
-            }
-            resp = self._mcp_call_sync("navigate", {"goal": goal_pose})
-            if not isinstance(resp, dict):
-                resp = {}
-            accepted = resp.get("accepted")
-            if accepted is False:
-                return False, f"goal rejected: {resp.get('detail', '')}"
-            raw_run_id = resp.get("run_id")
-            run_id = (raw_run_id if isinstance(raw_run_id, str)
-                      and raw_run_id.strip() else "")
-            with self._lock:
-                cancel_evt.active_nav_run_id = run_id
-            if accepted is not True and not run_id:
-                raise _NavRunUnaddressableError(
-                    "Nav2's navigate result did not confirm acceptance or return "
-                    "a usable run_id; the goal may be active, so the "
-                    "exploration speed cap is retained")
-            if accepted is not True:
-                raise RuntimeError(
-                    "Nav2's navigate result did not confirm acceptance; "
-                    "checking the returned run_id before restoring speed")
-            if not run_id:
-                raise _NavRunUnaddressableError(
-                    "Nav2 accepted the goal without a non-empty run_id; "
-                    "its empty-ID fallback could address another caller's run, "
-                    "so the exploration speed cap is retained")
-
-            deadline = time.time() + timeout_s
-            while time.time() < deadline:
-                if cancel_evt.cancel_requested:
-                    terminal = self._cancel_nav_run_and_wait(run_id, cancel_evt)
-                    return False, f"canceled during nav (Nav2 terminal: {terminal})"
-                try:
-                    blocked = self._goal_blocked(x, y)
-                except Exception as error:  # noqa: BLE001
-                    try:
-                        self._cancel_nav_run_and_wait(run_id, cancel_evt)
-                    except _NavRunStillActiveError as cancel_error:
-                        raise _NavRunStillActiveError(
-                            f"navigation check failed ({error}); {cancel_error}") from error
-                    raise
-                if blocked:
-                    # The goal was chosen before the camera saw what is there
-                    # (a table top the lidar's map lacks). Driving on puts the
-                    # robot against it; give the leg up and choose again.
-                    terminal = self._cancel_nav_run_and_wait(run_id, cancel_evt)
-                    return False, ("goal now inside an obstacle in the costmap "
-                                   f"(Nav2 terminal: {terminal})")
-                state = self._nav_terminal_state(run_id)
-                if state:
-                    self._mark_nav_run_terminal(cancel_evt)
-                    return state == "SUCCEEDED", f"nav terminal: {state}"
-                time.sleep(self.NAV_POLL_PERIOD_S)
-            terminal = self._cancel_nav_run_and_wait(run_id, cancel_evt)
-            return False, f"leg timeout (Nav2 terminal: {terminal})"
-        finally:
-            if cancel_evt.active_nav_run_id is None:
-                restore_error = self._restore_nav_speed_limit(cancel_evt)
-                if restore_error:
-                    raise RuntimeError(restore_error)
-
-    def _nav_terminal_state(self, run_id: str, *,
-                            timeout_s: float = None) -> Optional[str]:
-        response = self._mcp_call_sync("status", {"run_id": run_id},
-                                       timeout_s=timeout_s)
-        # An empty result means the call failed or did not decode; anything
-        # else is a status answer. `known` is not part of the navigation
-        # status contract, so a provider that omits it still gets its state
-        # read — only a stateless response counts as unknown.
-        if not isinstance(response, dict) or not response:
-            return None
-        state = str(response.get("state", "")).upper()
-        if state in ("SUCCEEDED", "FAILED", "CANCELED", "TIMEOUT"):
-            return state
-        if response.get("known") is False:
-            # The provider no longer has a record of this run, so it cannot
-            # be executing it. Whether it reached the goal is unknowable;
-            # what matters here is that the run ended.
-            return "UNTRACKED"
-        return None
-
-    def _mark_nav_run_terminal(self, handle: TaskHandle) -> None:
+        """Send a goal via the nav MCP `navigate` tool, then poll the
+        sibling `status` tool until terminal or timeout."""
+        # Navigate.srv carries a PoseStamped (`goal`) — encode xy in
+        # position and yaw as a unit quaternion in orientation. The nav
+        # service reads the identity quaternion (yaw=None) as yaw 0, not
+        # as "any heading", so callers that care must pass one.
+        if yaw is not None:
+            qz, qw = math.sin(yaw / 2.0), math.cos(yaw / 2.0)
+        else:
+            qz, qw = 0.0, 1.0
+        goal_pose = {
+            "header": {"frame_id": "map",
+                       "stamp": {"sec": 0, "nanosec": 0}},
+            "pose": {
+                "position": {"x": float(x), "y": float(y), "z": 0.0},
+                "orientation": {"x": 0.0, "y": 0.0, "z": qz, "w": qw},
+            },
+        }
         with self._lock:
-            handle.active_nav_run_id = None
+            if cancel_evt.cancel_requested:
+                return False, "canceled before navigation"
+            if cancel_evt.nav_start_error:
+                return False, cancel_evt.nav_start_error
+            if cancel_evt.nav_starting or cancel_evt.nav_run_id:
+                return False, "previous navigation stop unconfirmed"
+            cancel_evt.nav_starting = True
+        run_id = ""
+        problem = ""
+        try:
+            resp = self._mcp_call_sync("navigate", {"goal": goal_pose})
+            if isinstance(resp, dict) and resp.get("accepted") is False:
+                return False, f"goal rejected: {resp.get('detail', '')}"
+            if isinstance(resp, dict) and resp.get("accepted") is True:
+                candidate = resp.get("run_id")
+                if isinstance(candidate, str) and candidate.strip():
+                    run_id = candidate
+                else:
+                    problem = "navigation accepted without a valid run_id"
+            else:
+                problem = "navigation returned no valid acceptance reply"
+        except Exception as error:
+            problem = f"navigation start failed ({type(error).__name__}): {error}"
+        finally:
+            with self._lock:
+                cancel_evt.nav_starting = False
+                cancel_evt.nav_run_id = run_id
+                cancel_evt.nav_start_error = (
+                    f"{problem}; navigation start outcome unknown; "
+                    "remote motion may still be active; stop unconfirmed"
+                    if problem else ""
+                )
+                cancel_evt.nav_cancel_error = ""
+        if problem:
+            log.warning("[%s] %s", cancel_evt.task_id, cancel_evt.nav_start_error)
+            return False, cancel_evt.nav_start_error
 
-    def _cancel_nav_run_and_wait(self, run_id: str,
-                                 handle: TaskHandle) -> str:
-        """Restore only after the provider confirms the run is terminal."""
-        if not run_id:
-            raise _NavRunUnaddressableError(
-                "cannot safely cancel or query Nav2 with an empty run_id; "
-                "the latest-run fallback could target another caller")
-        # One deadline bounds every call below, not just the polling loop.
-        deadline = time.monotonic() + self.NAV_CANCEL_WAIT_S
-
-        def remaining() -> float:
-            return max(0.0, deadline - time.monotonic())
-
-        terminal = self._nav_terminal_state(run_id, timeout_s=remaining())
-        if terminal:
-            self._mark_nav_run_terminal(handle)
-            return terminal
-
-        response = self._mcp_call_sync("cancel", {"run_id": run_id},
-                                       timeout_s=remaining())
-        if not isinstance(response, dict):
-            response = {}
-        if not response.get("accepted", False):
-            detail = str(response.get("detail", "")).strip()
-            # Some providers prune a run's record as soon as it ends, then
-            # reject the cancel of that already-finished run. Re-check
-            # before declaring the run still active; UNTRACKED comes back
-            # from the status check itself.
-            terminal = self._nav_terminal_state(run_id, timeout_s=remaining())
-            if terminal:
-                self._mark_nav_run_terminal(handle)
-                return terminal
-            suffix = f": {detail}" if detail else ""
-            raise _NavRunStillActiveError(
-                f"Nav2 did not accept cancellation for run {run_id!r}{suffix}; "
-                "the run may still be active and the exploration speed cap is retained")
-
-        while remaining() > 0.0:
-            terminal = self._nav_terminal_state(run_id, timeout_s=remaining())
-            if terminal:
-                self._mark_nav_run_terminal(handle)
-                return terminal
-            if remaining() > 0.0:
-                time.sleep(min(self.NAV_POLL_PERIOD_S, remaining()))
-
-        raise _NavRunStillActiveError(
-            f"Nav2 run {run_id!r} remained active or unconfirmed after "
-            f"{self.NAV_CANCEL_WAIT_S:g}s; the exploration speed cap is retained")
+        deadline = time.time() + timeout_s
+        while time.time() < deadline:
+            if cancel_evt.cancel_requested:
+                accepted, detail = self._cancel_navigation(cancel_evt)
+                return False, "canceled during nav" if accepted else detail
+            if self._goal_blocked(x, y):
+                # The goal was chosen before the camera saw what is there
+                # (a table top the lidar's map lacks). Driving on puts the
+                # robot against it; give the leg up and choose again.
+                self._cancel_navigation(cancel_evt)
+                return False, "goal now inside an obstacle in the costmap"
+            sresp = self._mcp_call_sync("status", {"run_id": run_id})
+            try:
+                state = _navigation_state(sresp, run_id)
+            except _NavigationRunMissing as error:
+                with self._lock:
+                    if cancel_evt.nav_run_id == run_id:
+                        cancel_evt.nav_run_id = ""
+                        cancel_evt.nav_stop_error = str(error)
+                return False, str(error)
+            if state in ("SUCCEEDED", "FAILED", "CANCELED", "TIMEOUT"):
+                with self._lock:
+                    cancel_evt.nav_run_id = ""
+                return state == "SUCCEEDED", f"nav terminal: {state}"
+            time.sleep(self.NAV_POLL_PERIOD_S)
+        self._cancel_navigation(cancel_evt)
+        return False, "leg timeout"
 
     def _goal_blocked(self, x: float, y: float) -> bool:
         """Whether the costmap now has a lethal cell within the robot's
@@ -1277,6 +1054,27 @@ class ExploreController:
         gv = self._with_costmap(GridView.from_msg(latest), latest)
         return not is_target_safe(gv, x, y, safe_radius_m=self.robot_radius_m)
 
+    def _nav_cancel_rpc(self, run_id: str) -> Tuple[bool, str]:
+        """Keep the handle until navigation actually reports a terminal state."""
+        if not run_id:
+            return False, "navigation run_id missing; stop unconfirmed"
+        response = self._mcp_call_sync("cancel", {"run_id": run_id})
+        deadline = time.monotonic() + self.NAV_CANCEL_POLL_TIMEOUT_S
+        while True:
+            status = self._mcp_call_sync("status", {"run_id": run_id})
+            state = _navigation_state(status, run_id)
+            if state in ("SUCCEEDED", "FAILED", "CANCELED", "TIMEOUT"):
+                return True, f"navigation already terminal: {state}"
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            time.sleep(min(self.NAV_CANCEL_POLL_PERIOD_S, remaining))
+        if isinstance(response, dict) and response.get("accepted") is True:
+            return False, f"navigation accepted cancel but termination is unconfirmed: {state}"
+        detail = response.get("detail") if isinstance(response, dict) else ""
+        return False, detail or "navigation did not acknowledge cancellation"
+
+
 # ── Helpers ───────────────────────────────────────────────────────────
 # A hung nav or Scene server must not hang the task: without a bound the
 # task stayed "exploring" forever, cancel could not stop it, and start()
@@ -1284,35 +1082,38 @@ class ExploreController:
 MCP_CALL_TIMEOUT_S = 10.0
 
 
-def _run_coroutine_sync(make_coro, timeout_s: float = None) -> Any:
+def _run_coroutine_sync(make_coro, *, timeout_s: Optional[float] = None) -> Any:
     """Run the coroutine returned by make_coro() to completion, or raise
-    TimeoutError after timeout_s (default MCP_CALL_TIMEOUT_S).
+    TimeoutError after MCP_CALL_TIMEOUT_S.
 
-    The coroutine runs on a short-lived thread with its own loop: the MCP
-    cancel handler calls cancel() from inside a running loop, where
-    asyncio.run() refuses to start, and a call that ignores cancellation
-    must not hold the caller past its deadline."""
+    asyncio.run() refuses to start inside a running event loop, which
+    is where the MCP cancel handler calls cancel() from. In that case
+    run it on a short-lived thread with its own loop instead."""
     import asyncio
 
-    if timeout_s is None:
-        timeout_s = MCP_CALL_TIMEOUT_S
-    if timeout_s <= 0.0:
-        raise TimeoutError("mcp call deadline already passed")
+    timeout_s = min(MCP_CALL_TIMEOUT_S, timeout_s) if timeout_s is not None else MCP_CALL_TIMEOUT_S
+
+    def bounded():
+        return asyncio.wait_for(make_coro(), timeout_s)
+
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return asyncio.run(bounded())
 
     result: dict = {}
 
     def runner() -> None:
         try:
-            result["value"] = asyncio.run(
-                asyncio.wait_for(make_coro(), timeout_s))
+            result["value"] = asyncio.run(bounded())
         except BaseException as e:  # noqa: BLE001
             result["error"] = e
 
     t = threading.Thread(target=runner, name="explore-mcp-call", daemon=True)
     t.start()
-    t.join(timeout_s)
+    t.join(timeout_s + 1.0)
     if t.is_alive():
-        raise TimeoutError(f"mcp call did not finish in {timeout_s:g}s")
+        raise TimeoutError(f"mcp call did not finish in {timeout_s}s")
     if "error" in result:
         raise result["error"]
     return result.get("value")
